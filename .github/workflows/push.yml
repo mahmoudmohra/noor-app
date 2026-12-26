@@ -1,0 +1,184 @@
+name: Send app notifications
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: push-sender
+  cancel-in-progress: false
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Send new notifications
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          mkdir -p /tmp/push && cd /tmp/push
+          echo '{"type":"module"}' > package.json
+          npm install --silent --no-audit --no-fund firebase-admin@13
+          cat > send.mjs <<'NOOR_EOF'
+          // مُرسِل إشعارات تطبيق مسجد النور المبين.
+          // بيقرأ الرسائل الجديدة من قاعدة البيانات (تعاميم، غياب، تنبيهات الإدارة، تحديث التطبيق)
+          // وبيبعتها إشعارات على الجوالات (Firebase Cloud Messaging) حسب المواضيع.
+          // بيشتغل من GitHub Actions كل كم دقيقة. مفتاح الخدمة سرّي بالـ Secrets، مش بالتطبيق.
+          //
+          // DRY_RUN=1 بيطبع الإشعارات بدل ما يبعتها (للتجربة).
+          import { initializeApp, cert } from 'firebase-admin/app';
+          import { getFirestore, Timestamp } from 'firebase-admin/firestore';
+          import { getMessaging } from 'firebase-admin/messaging';
+          import { createHmac } from 'node:crypto';
+
+          // أسماء المواضيع الشخصية مش أرقام هوية: بصمة (HMAC) قصيرة. نفس الطريقة بالتطبيق (app_notifications.dart).
+          const TOPIC_SALT = 'noor-mosque-topics-v1';
+          export const personTopic = (prefix, id) => `${prefix}_${createHmac('sha256', TOPIC_SALT).update(String(id)).digest('hex').slice(0, 24)}`;
+
+          const LOOKBACK_MS = 3 * 60 * 60 * 1000; // بنرجع 3 ساعات لورا (رسائل انكتبت بدون نت وانرفعت متأخر)
+          const MAX_SENT_IDS = 600;
+
+          export function topicOf(col, d) {
+            const clean = (s) => String(s ?? '').replace(/[^0-9A-Za-z_\-]/g, '');
+            if (col === 'parent_notices') return clean(d.student_id) ? personTopic('s', clean(d.student_id)) : null;
+            if (col === 'alerts') return 'admins';
+            if (col === 'notifications') {
+              const a = d.target_audience;
+              if (a === 'all') return 'staff';
+              if (a === 'parents') return 'parents';
+              if (a === 'individual') return clean(d.target_user_id) ? personTopic('u', clean(d.target_user_id)) : null;
+              return null; // 'parent' بينبعت من parent_notices
+            }
+            return null;
+          }
+
+          export function messageOf(col, d) {
+            const title = String(d.title || (col === 'alerts' ? 'تنبيه للإدارة' : 'مسجد النور المبين')).slice(0, 80);
+            let body = String(d.body || '').replace(/\s+/g, ' ').trim();
+            if (body.length > 220) body = body.slice(0, 217) + '…';
+            return { title, body };
+          }
+
+          function tsOf(d) {
+            const v = d.date ?? d.created_at;
+            return v instanceof Timestamp ? v.toMillis() : 0;
+          }
+
+          export async function run({ db, send, now = Date.now(), log = console.log }) {
+            const stateRef = db.collection('push_state').doc('cursor');
+            const stateSnap = await stateRef.get();
+            const state = stateSnap.exists ? stateSnap.data() : null;
+            if (!state) {
+              // أول تشغيل: ما بنبعت القديم، بنبدأ من الآن.
+              const settings = (await db.collection('site').doc('settings').get()).data() ?? {};
+              const old = [];
+              for (const col of ['notifications', 'parent_notices', 'alerts']) {
+                const q = await db.collection(col).where('date', '>=', Timestamp.fromMillis(now - LOOKBACK_MS)).limit(300).get();
+                for (const doc of q.docs) old.push(`${col}/${doc.id}`);
+              }
+              await stateRef.set({ since: Timestamp.fromMillis(now), sent: old.slice(-MAX_SENT_IDS), build: settings.latest_build ?? 0, updated_at: Timestamp.fromMillis(now) });
+              log('first run: cursor set, nothing sent');
+              return { sent: 0 };
+            }
+            const since = Math.max(state.since?.toMillis?.() ?? now, now - 7 * 24 * 3600 * 1000);
+            const from = Timestamp.fromMillis(since - LOOKBACK_MS);
+            const sentIds = new Set(state.sent ?? []);
+            const out = [];
+            for (const [col, field] of [['notifications', 'date'], ['parent_notices', 'date'], ['alerts', 'date']]) {
+              const q = await db.collection(col).where(field, '>=', from).limit(300).get();
+              for (const doc of q.docs) {
+                const key = `${col}/${doc.id}`;
+                const d = doc.data();
+                if (sentIds.has(key) || tsOf(d) > now + 60000) continue;
+                // بس اللي انكتب بقاعدة البيانات بعد آخر تشغيل (حتى لو تاريخه أقدم لأنه انكتب بدون نت).
+                if (doc.createTime && doc.createTime.toMillis() <= since - 60000) continue;
+                // رسالة الغياب اللي انشالت (تصحيح حضور) ما بتنبعت.
+                const topic = topicOf(col, d);
+                if (!topic) {
+                  sentIds.add(key);
+                  continue;
+                }
+                out.push({ key, topic, ...messageOf(col, d) });
+              }
+            }
+            // تحديث جديد للتطبيق
+            const settings = (await db.collection('site').doc('settings').get()).data() ?? {};
+            let build = state.build ?? 0;
+            if ((settings.latest_build ?? 0) > build) {
+              build = settings.latest_build;
+              out.push({ key: `update/${build}`, topic: 'all', title: 'تحديث جديد لتطبيق المسجد', body: `نزل الإصدار ${settings.latest_version ?? ''}. افتح التطبيق وحدّثه.`.replace(/\s+/g, ' ') });
+            }
+            let sent = 0;
+            let failed = 0;
+            for (const m of out) {
+              try {
+                await send({
+                  topic: m.topic,
+                  notification: { title: m.title, body: m.body },
+                  android: { priority: 'high', notification: { channelId: 'noor_high', icon: 'ic_stat_noor', sound: 'default' } },
+                });
+                sent++;
+                sentIds.add(m.key);
+              } catch (e) {
+                // ما بنطبع اسم الرسالة ولا محتواها (سجلات GitHub عامة)، بس نوع الخطأ.
+                failed++;
+                log(`failed: ${e.code || 'error'}`);
+              }
+            }
+            const keep = [...sentIds].slice(-MAX_SENT_IDS);
+            await stateRef.set({ since: Timestamp.fromMillis(now), sent: keep, build, updated_at: Timestamp.fromMillis(now) });
+            return { sent, failed };
+          }
+
+          if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop())) {
+            const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
+            if (!raw && !process.env.FIRESTORE_EMULATOR_HOST) {
+              console.log('No FIREBASE_SERVICE_ACCOUNT secret yet. Nothing to do.');
+              process.exit(0);
+            }
+            let sa = null;
+            try {
+              sa = raw ? JSON.parse(raw) : null;
+            } catch {
+              console.log('FIREBASE_SERVICE_ACCOUNT is not valid JSON. Paste the whole key file content.');
+              process.exit(1);
+            }
+            let app;
+            try {
+              app = sa ? initializeApp({ credential: cert(sa) }) : initializeApp({ projectId: process.env.GCLOUD_PROJECT || 'demo-noor' });
+            } catch (e) {
+              console.log(`error: the key is not a Firebase service account key (${e.code || 'invalid'})`);
+              process.exit(1);
+            }
+            const db = getFirestore(app);
+            const dry = !!process.env.DRY_RUN;
+            const messaging = dry ? null : getMessaging(app);
+            let res;
+            try {
+              res = await run({ db, send: dry ? async () => {} : (m) => messaging.send(m) });
+            } catch (e) {
+              console.log(`error: ${e.code || 'unknown'}`);
+              process.exit(1);
+            }
+            // بس أرقام، بدون أي بيانات.
+            console.log(`sent ${res.sent}, failed ${res.failed ?? 0}`);
+          }
+          NOOR_EOF
+          node send.mjs
+      - name: Keep the schedule alive
+        if: github.event_name == 'schedule'
+        run: |
+          f=.github/keepalive
+          last=$(git log -1 --format=%ct -- "$f" 2>/dev/null || echo 0)
+          [ -z "$last" ] && last=0
+          if [ $(( $(date +%s) - last )) -gt 2592000 ]; then
+            date -u +%FT%TZ > "$f"
+            git config user.name "noor-bot"
+            git config user.email "noor-bot@users.noreply.github.com"
+            git add "$f" && git commit -qm "keepalive" && git push -q
+          fi
